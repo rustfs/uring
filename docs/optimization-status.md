@@ -24,7 +24,7 @@ integration are separate gates; a checked code item does not close the roadmap.
 The integrated code revision `7e2f1aa` passed 104 tests on unrestricted Linux:
 71 unit, 4 admission, 21 read/cancellation, 6 fault and 2 shard-policy tests.
 No test skipped; the mandatory `DIRECT_OK` marker was observed. All-feature
-Clippy, formatting, 10 Python evidence-runner tests and the instrumented
+Clippy, formatting, 10 evidence-runner tests and the instrumented
 eight-strategy benchmark correctness smoke also passed. The default-feature
 native suite passed another 90 tests with no skips and the same direct marker.
 A Linux-target
@@ -95,7 +95,7 @@ checks, not native execution. Subsequently, [CI #55](https://github.com/rustfs/u
 at `a942ac1` passed all three jobs: 127 all-feature native tests (76 unit, 4
 admission, 21 read/cancel, 6 fault, 11 prefetch, 2 shard-policy, 7 shutdown), the
 mandatory O_DIRECT marker, ordered-prefetch and both benchmark CLI smokes, lint
-and 20 Python tests. Docker also passed restricted degradation and unrestricted
+and 20 evidence-runner tests. Docker also passed restricted degradation and unrestricted
 native legs; its fault-injection-only build does not enable `tokio-runtime`.
 Later documentation-only commits do not change this tested implementation;
 their own workflow status remains separate. No throughput or hard cleanup
@@ -104,7 +104,7 @@ deadline is claimed.
 `6927bb0` adds explicit same-binary calibration: identical executable content,
 zero diagnostics interval on every leg, unchanged endpoint drift thresholds,
 and a separate drift check for each middle leg against the endpoint mean.
-Calibration never emits candidate-attribution fields; 20 Python tests pass,
+Calibration never emits candidate-attribution fields; 20 evidence-runner tests passed,
 including synthetic three-round execution and early-stop cases. These tests do
 not establish a stable native calibration.
 

@@ -51,3 +51,16 @@ libc = "0.2.191"
 
 [dev-dependencies]
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "sync", "time"] }
+
+[target.'cfg(unix)'.dev-dependencies]
+clap = { version = "4.6", features = ["derive"] }
+csv = "1.4"
+rustix = { version = "1.1", features = ["process"] }
+serde_json = "1.0"
+sha2 = "0.11"
+signal-hook = { version = "0.4", default-features = false }
+tempfile = "3.27"
+
+[[example]]
+name = "bench_abba"
+test = true

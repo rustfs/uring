@@ -148,7 +148,7 @@ rate separately when studying tail latency.
 
 ### ABBA driver runner
 
-`scripts/bench-abba.py` (Python 3.11+, Linux, GNU time, taskset) runs three or
+The `bench_abba` Cargo example (Linux, GNU time, taskset) runs three or
 more A1/B1/B2/A2 rounds against a **pre-created, byte-verified** warm-cache
 dataset. Build two release artifacts from the same source with diagnostics off
 and on, using separate target directories. Supply explicit binaries, source
@@ -157,7 +157,8 @@ services, changes their configuration, clears global caches, or overwrites an
 existing result directory.
 
 ```sh
-python3 scripts/bench-abba.py \
+cargo build --locked --release --example bench_abba
+target/release/examples/bench_abba \
   --baseline /test/target-off/release/examples/concurrent_pread_bench \
   --candidate /test/target-on/release/examples/concurrent_pread_bench \
   --data-file /test/verified-data.bin --run-dir /test/results/new-run \
@@ -220,7 +221,7 @@ overhead budget, or proved a RustFS/S3 benefit. Review signed candidate changes
 and resource reports against the application SLO separately. Duration histograms
 with too few sampled operations are not reliable tail estimates.
 
-Runner gate tests: `python3 -m unittest discover -s scripts -p 'test_bench_abba.py'`.
+Run the runner gate tests with `cargo test --locked --example bench_abba`.
 Calibration regressions use synthetic CSV/resource reports and mocked workload
 execution to cover mode validation, matching hashes, endpoint and middle drift,
 opposite-noise rejection, three-round success and early failure. They verify the
