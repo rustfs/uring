@@ -23,6 +23,25 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-01
+
+### Added
+
+- `OwnedUringDriver<Owner>` and `OwnedReadHandle<Owner>` let callers attach a
+  resource lease to a buffered, direct, or stream read. The driver retains the
+  owner through the final read CQE, including after the caller drops the handle
+  or its runtime shuts down. Unresolved reads retain their owners on a bounded
+  shutdown bailout. Existing `UringDriver` and `ReadHandle` APIs are available
+  through the unit-owner aliases. ([#20])
+
+### Changed
+
+- The ABBA benchmark runner is now the `bench_abba` Cargo example. It preserves
+  the calibration and comparison gates, per-leg resource reports, and JSON
+  artifacts. Cargo also runs its tests in CI. See the [benchmarking guide](docs/benchmarking.md#abba-driver-runner).
+- Updated Tokio to 1.54.1, `io-uring` to 0.7.17, and `libc` to 0.2.191.
+  The manifest no longer declares a minimum supported Rust version.
+
 ## [0.3.0] - 2026-09-24
 
 ### Added
@@ -304,11 +323,13 @@ built. They are listed so nobody re-opens them without new evidence.
 [#6]: https://github.com/rustfs/uring/pull/6
 [#11]: https://github.com/rustfs/uring/pull/11
 [#13]: https://github.com/rustfs/uring/pull/13
+[#20]: https://github.com/rustfs/uring/pull/20
 [rustfs/backlog#1051]: https://github.com/rustfs/backlog/issues/1051
 [rustfs/backlog#1144]: https://github.com/rustfs/backlog/issues/1144
 [rustfs/backlog#1159]: https://github.com/rustfs/backlog/issues/1159
-[Unreleased]: https://github.com/rustfs/uring/compare/0.3.0...HEAD
-[0.3.0]: https://github.com/rustfs/uring/compare/0.2.2...0.3.0
+[Unreleased]: https://github.com/rustfs/uring/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/rustfs/uring/compare/v0.3.0...v0.4.0
+[0.3.0]: https://github.com/rustfs/uring/compare/0.2.2...v0.3.0
 [0.2.2]: https://github.com/rustfs/uring/compare/0.2.1...0.2.2
 [0.2.1]: https://github.com/rustfs/uring/compare/0.2.0...0.2.1
 [0.2.0]: https://github.com/rustfs/uring/compare/0.1.0...0.2.0
