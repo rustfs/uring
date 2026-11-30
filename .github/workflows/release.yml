@@ -1,0 +1,128 @@
+# Copyright 2024 RustFS Team
+# SPDX-License-Identifier: Apache-2.0
+
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag (vX.Y.Z)
+        required: true
+        type: string
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  publish-crate:
+    name: Publish on crates.io
+    runs-on: ubuntu-latest
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+    outputs:
+      tag: ${{ steps.tag.outputs.name }}
+    steps:
+      - name: Validate tag name
+        id: tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+        run: |
+          if [[ ! "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo '::error::Expected a release tag in vX.Y.Z format'
+            exit 1
+          fi
+          printf 'name=%s\n' "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ steps.tag.outputs.name }}
+          persist-credentials: false
+      - name: Install stable Rust
+        run: rustup toolchain install stable --profile minimal
+      - name: Verify release candidate
+        id: verify
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.name }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          commit=$(git rev-parse HEAD)
+          if [[ "$GITHUB_EVENT_NAME" == push && "$commit" != "$(git rev-parse "$GITHUB_SHA^{commit}")" ]]; then
+            echo '::error::The release tag changed after the push event'
+            exit 1
+          fi
+          version=$(cargo +stable metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "rustfs-uring") | .version')
+          if [[ "$RELEASE_TAG" != "v$version" ]]; then
+            echo '::error::The release tag must match the Cargo package version'
+            exit 1
+          fi
+          conclusion=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
+            --event push --commit "$commit" --limit 1 --json conclusion --jq '.[0].conclusion')
+          if [[ "$conclusion" != success ]]; then
+            echo '::error::CI must succeed on main for the tagged commit before publishing'
+            exit 1
+          fi
+
+          checksum=$(curl --fail --silent --show-error --retry 3 --max-time 30 \
+            https://index.crates.io/ru/st/rustfs-uring |
+            jq -rs --arg version "$version" 'map(select(.vers == $version)) | first |
+              if .yanked then error("This crate version is yanked") else .cksum // "" end')
+          if [[ -z "$checksum" ]]; then
+            echo 'publish=true' >> "$GITHUB_OUTPUT"
+          else
+            crate="rustfs-uring-$version"
+            archive=$(mktemp)
+            trap 'rm -f "$archive"' EXIT
+            curl --fail --silent --show-error --retry 3 --max-time 30 --output "$archive" \
+              "https://static.crates.io/crates/rustfs-uring/$crate.crate"
+            archive_checksum=$(sha256sum "$archive")
+            if [[ "${archive_checksum%% *}" != "$checksum" ]]; then
+              echo '::error::The downloaded crate does not match the registry checksum'
+              exit 1
+            fi
+            published_commit=$(tar -xOzf "$archive" "$crate/.cargo_vcs_info.json" |
+              jq -er 'select(.git.dirty != true) | .git.sha1')
+            if [[ "$published_commit" != "$commit" ]]; then
+              echo '::error::The published crate and release tag point to different commits'
+              exit 1
+            fi
+            echo 'publish=false' >> "$GITHUB_OUTPUT"
+          fi
+      # Register rustfs/uring and release.yml as a trusted publisher for rustfs-uring on crates.io.
+      - name: Authenticate with crates.io
+        id: auth
+        if: steps.verify.outputs.publish == 'true'
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+      - name: Publish crate
+        if: steps.verify.outputs.publish == 'true'
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
+        run: cargo +stable publish --locked --registry crates-io
+
+  github-release:
+    name: Create GitHub Release
+    needs: publish-crate
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Create GitHub Release from tag
+        env:
+          RELEASE_TAG: ${{ needs.publish-crate.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ! gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" \
+              --verify-tag --title "rustfs-uring $RELEASE_TAG" --generate-notes
+          fi
