@@ -41,18 +41,18 @@ tokio-runtime = ["tokio/rt"]
 
 [target.'cfg(target_os = "linux")'.dependencies]
 io-uring = "0.7.17"
-libc = "0.2.191"
+libc = "0.2.192"
 # tracing for driver diagnostics: unifies with the RustFS tracing pipeline for
 # structured, filterable observability; a no-op when no subscriber is installed.
 tracing = { version = "0.1.45", default-features = false, features = ["std"] }
-tokio = { version = "1.54.2", default-features = false, features = ["sync"] }
+tokio = { version = "1.55.0", default-features = false, features = ["sync"] }
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
-tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "sync", "time"] }
 
 [target.'cfg(not(target_os = "linux"))'.dev-dependencies]
 # The portable ordered-prefetch tests use Tokio semaphores.
-tokio = { version = "1.54.2", default-features = false, features = ["sync"] }
+tokio = { version = "1.55.0", default-features = false, features = ["sync"] }
 
 [target.'cfg(unix)'.dev-dependencies]
 clap = { version = "4.6", features = ["derive"] }
