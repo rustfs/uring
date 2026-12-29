@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque, hash_map::Entry};
 use std::fs::File;
 use std::io;
 use std::io::Write as _;
@@ -861,8 +861,8 @@ struct Pending<O = ()> {
     /// progress, bounded by `MAX_TRANSIENT_RETRIES` so a storm cannot spin the
     /// driver thread (rustfs/backlog#1166). Reset whenever a read makes progress.
     transient_retries: u32,
-    /// Explicit cancel intent, independent of receiver closure: opting out of
-    /// drop-cancel must still finish positioned reads after abandoning results.
+    /// Set once when drop or shutdown queues AsyncCancel. Closing a receiver
+    /// alone must not stop reads that opted out of drop-cancel.
     cancel_requested: bool,
 }
 
@@ -874,18 +874,24 @@ impl<O> Pending<O> {
     /// resubmit calls it after `nread` has advanced (rustfs/backlog#1058/#1166).
     /// For an `O_DIRECT` read `pad + nread`, `offset + nread`, and the remaining
     /// length are all block-aligned.
-    fn read_sqe(&self, ud: u64) -> io_uring::squeue::Entry {
+    fn read_sqe(&mut self, ud: u64) -> io_uring::squeue::Entry {
         let remaining = self.region_len - self.nread;
-        // SAFETY: `pad + nread < pad + region_len <= buf.len()`, and the buffer
-        // lives in the pending table until the CQE, so the kernel may write here.
-        // The read region is exclusively owned by this entry (no live aliases),
-        // so deriving a `*mut` from the shared `as_ptr` is sound.
-        let ptr = unsafe { self.buf.as_ptr().add(self.pad + self.nread).cast_mut() };
+        // SAFETY: pad + nread <= pad + region_len <= buf.len(). A zero-length
+        // read never dereferences the pointer. The allocation stays in the
+        // pending table until the CQE, before any continuation is prepared.
+        let ptr = unsafe { self.buf.as_mut_ptr().add(self.pad + self.nread) };
         let next_off = self.offset + self.nread as u64;
         opcode::Read::new(types::Fd(self.file.as_raw_fd()), ptr, remaining as u32)
             .offset(next_off)
             .build()
             .user_data(ud)
+    }
+
+    fn queue_cancel(&mut self, backlog: &mut VecDeque<io_uring::squeue::Entry>, id: u64) {
+        if !self.cancel_requested {
+            backlog.push_back(opcode::AsyncCancel::new(id).build().user_data(id | CANCEL_BIT));
+            self.cancel_requested = true;
+        }
     }
 }
 
@@ -1071,11 +1077,11 @@ impl<O> Drop for OwnedReadHandle<O> {
             // delivered to a receiver that is about to drop anyway
             // (rustfs/backlog#1163).
             self.rx.close();
-            let _ = self.tx.send(Msg::Cancel { id: self.id });
-            // Wake the loop so the cancel is queued now, not after the
-            // heartbeat. On an idle ring (the hung-disk case cancel-on-drop
-            // exists for) this keeps orphan reclamation prompt.
-            wake.signal();
+            // A result sent before close (even an error) is terminal. Dropping
+            // an unpolled result needs neither a cancel message nor a wake.
+            if self.rx.is_empty() && self.tx.send(Msg::Cancel { id: self.id }).is_ok() {
+                wake.signal();
+            }
         }
     }
 }
@@ -2251,13 +2257,10 @@ fn reap_read<O>(p: &mut Pending<O>, id: u64, res: i32, shutting_down: bool) -> R
     }
 }
 
-/// Queue at most one `AsyncCancel` per op (rustfs/backlog#1167): a drop-cancel
-/// followed by a shutdown, or the submit-error shutdown, must not enqueue a
-/// second cancel for the same id. The set is bounded by the pending table
-/// because ids are monotonic and an entry is removed when its op is reaped.
-fn queue_cancel(backlog: &mut VecDeque<io_uring::squeue::Entry>, queued_cancels: &mut HashSet<u64>, id: u64) {
-    if queued_cancels.insert(id) {
-        backlog.push_back(opcode::AsyncCancel::new(id).build().user_data(id | CANCEL_BIT));
+/// Both shutdown paths share the same per-read deduplication as drop-cancel.
+fn queue_all_cancels<O>(pending: &mut HashMap<u64, Pending<O>>, backlog: &mut VecDeque<io_uring::squeue::Entry>) {
+    for (&id, read) in pending {
+        read.queue_cancel(backlog, id);
     }
 }
 
@@ -2303,17 +2306,13 @@ fn submit_ring<O>(
     consecutive_submit_errors: &mut u32,
     submit_error_logged: &mut bool,
     shutting_down: &mut bool,
-    queued_cancels: &mut HashSet<u64>,
 ) -> usize {
     flush_backlog(&mut state.ring, &mut state.backlog);
     let Some(result) = submit_if_needed(&mut state.ring) else {
         return 0;
     };
     handle_submit_result(result, stats, consecutive_submit_errors, submit_error_logged, shutting_down, || {
-        let ids: Vec<u64> = state.pending.keys().copied().collect();
-        for id in ids {
-            queue_cancel(&mut state.backlog, queued_cancels, id);
-        }
+        queue_all_cancels(&mut state.pending, &mut state.backlog);
     })
 }
 
@@ -2397,12 +2396,6 @@ fn drive<O>(
     let mut consecutive_submit_errors: u32 = 0;
     let mut submit_error_logged = false;
     let mut previous_cq_overflow = 0;
-    // Ids with an AsyncCancel already queued, so a drop-cancel followed by a
-    // shutdown (or vice versa) does not enqueue a second cancel for the same op —
-    // keeping total completions <= 2*entries and CQ overflow unreachable
-    // (rustfs/backlog#1167). Ids are monotonic, so an entry is removed only when
-    // its pending op is reaped; the set stays bounded by the pending table.
-    let mut queued_cancels: HashSet<u64> = HashSet::new();
 
     // Bounded-drain deadline (C4, rustfs/backlog#1055). Production always uses the
     // fixed DRAIN_TIMEOUT; a fault-injection build may shorten it via env so the
@@ -2520,49 +2513,48 @@ fn drive<O>(
                     // math and the `Read` builder live in exactly one place.
                     // Moving the Vec never relocates its heap block, so the pointer
                     // the SQE captures stays valid.
-                    state.pending.insert(
-                        id,
-                        Pending {
-                            #[cfg(feature = "diagnostics")]
-                            timing,
-                            buf,
-                            file,
-                            done: Some(done),
-                            offset: kernel_offset,
-                            nread: 0,
-                            // Released exactly when this entry is removed at the
-                            // final CQE — never at future drop (backlog#1060).
-                            _permit: permit,
-                            _owner: owner,
-                            pad,
-                            head,
-                            want: len,
-                            region_len,
-                            align,
-                            transient_retries: 0,
-                            cancel_requested: false,
-                        },
-                    );
-                    let sqe = state.pending.get(&id).expect("just inserted").read_sqe(id);
+                    let Entry::Vacant(slot) = state.pending.entry(id) else {
+                        unreachable!("read ids are unique");
+                    };
+                    let pending = slot.insert(Pending {
+                        #[cfg(feature = "diagnostics")]
+                        timing,
+                        buf,
+                        file,
+                        done: Some(done),
+                        offset: kernel_offset,
+                        nread: 0,
+                        // Released exactly when this entry is removed at the
+                        // final CQE — never at future drop (backlog#1060).
+                        _permit: permit,
+                        _owner: owner,
+                        pad,
+                        head,
+                        want: len,
+                        region_len,
+                        align,
+                        transient_retries: 0,
+                        cancel_requested: false,
+                    });
+                    let sqe = pending.read_sqe(id);
                     stats.submitted.fetch_add(1, Ordering::SeqCst);
                     stats.in_flight.fetch_add(1, Ordering::SeqCst);
                     state.backlog.push_back(sqe);
                     #[cfg(feature = "diagnostics")]
-                    if let Some(timing) = state.pending.get(&id).and_then(|p| p.timing.as_ref()) {
+                    if let Some(timing) = &pending.timing {
                         timing.prepared();
                     }
                 }
                 Msg::Cancel { id } => {
                     if let Some(pending) = state.pending.get_mut(&id) {
-                        pending.cancel_requested = true;
-                        queue_cancel(&mut state.backlog, &mut queued_cancels, id);
+                        pending.queue_cancel(&mut state.backlog, id);
                     }
                 }
                 Msg::Shutdown => {
-                    shutting_down = true;
-                    let ids: Vec<u64> = state.pending.keys().copied().collect();
-                    for id in ids {
-                        queue_cancel(&mut state.backlog, &mut queued_cancels, id);
+                    // No more reads enter the table after this transition.
+                    if !shutting_down {
+                        shutting_down = true;
+                        queue_all_cancels(&mut state.pending, &mut state.backlog);
                     }
                 }
                 #[cfg(feature = "fault-injection")]
@@ -2586,7 +2578,6 @@ fn drive<O>(
             &mut consecutive_submit_errors,
             &mut submit_error_logged,
             &mut shutting_down,
-            &mut queued_cancels,
         );
 
         // 3. Reap. A Pending entry (and thus its buffer) is dropped ONLY when
@@ -2620,30 +2611,19 @@ fn drive<O>(
             // is done with the buffer — the eventual `forget` leaks a completed
             // allocation, never live memory.
             #[cfg(feature = "fault-injection")]
-            if fault_stuck_drain && state.pending.contains_key(&ud) {
+            if fault_stuck_drain {
                 continue;
             }
-            let res = cqe.result();
-            if !state.pending.contains_key(&ud) {
+            let Entry::Occupied(mut entry) = state.pending.entry(ud) else {
                 continue;
-            }
-            #[cfg(feature = "diagnostics")]
-            let timing = state
-                .pending
-                .get(&ud)
-                .and_then(|p| p.timing.as_ref())
-                .map(|trace| (Arc::clone(trace), trace.now()));
-
-            // Decide the next step while borrowing the entry, then act after
-            // the borrow ends (finish removes it; resubmit re-queues an SQE).
-            let step = {
-                let p = state.pending.get_mut(&ud).expect("checked above");
-                reap_read(p, ud, res, shutting_down)
             };
-
+            let pending = entry.get_mut();
             #[cfg(feature = "diagnostics")]
-            if let Some((timing, started)) = &timing {
-                timing.reaped(*started, matches!(&step, ReapStep::Finish(_)));
+            let started = pending.timing.as_ref().map(|trace| trace.now());
+            let step = reap_read(pending, ud, cqe.result(), shutting_down);
+            #[cfg(feature = "diagnostics")]
+            if let (Some(timing), Some(started)) = (&pending.timing, started) {
+                timing.reaped(started, matches!(&step, ReapStep::Finish(_)));
             }
             match step {
                 ReapStep::Finish(outcome) => {
@@ -2652,7 +2632,7 @@ fn drive<O>(
                     // truncated to res. When P3 reuses a driver-owned slab
                     // across requests, this ⊆ [0, res) property MUST be
                     // preserved or a previous tenant's object bytes leak.
-                    let mut p = state.pending.remove(&ud).expect("checked above");
+                    let mut p = entry.remove();
                     #[cfg(feature = "diagnostics")]
                     if let Some(timing) = &p.timing {
                         timing.sending();
@@ -2664,10 +2644,6 @@ fn drive<O>(
                         Err(_) => stats.orphan_reclaimed.fetch_add(1, Ordering::SeqCst),
                     };
                     stats.in_flight.fetch_sub(1, Ordering::SeqCst);
-                    // Drop any queued-cancel bookkeeping for this now-gone op so
-                    // the dedup set stays bounded by the pending table
-                    // (rustfs/backlog#1167).
-                    queued_cancels.remove(&ud);
                     // `p` (and with it `_permit`) is dropped here, at the CQE
                     // and pending-table removal — never at future drop (C10,
                     // rustfs/backlog#1060). No manual release to forget.
@@ -2687,7 +2663,6 @@ fn drive<O>(
             &mut consecutive_submit_errors,
             &mut submit_error_logged,
             &mut shutting_down,
-            &mut queued_cancels,
         );
 
         // Monitor CQ overflow. With NODROP (asserted at probe) overflowed CQEs

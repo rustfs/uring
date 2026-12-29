@@ -12,7 +12,6 @@ struct ResultHarness {
     shutdown_calls: usize,
     pending: HashMap<u64, Pending>,
     backlog: VecDeque<io_uring::squeue::Entry>,
-    queued_cancels: HashSet<u64>,
 }
 
 impl ResultHarness {
@@ -25,9 +24,7 @@ impl ResultHarness {
             &mut self.shutting_down,
             || {
                 self.shutdown_calls += 1;
-                for id in self.pending.keys() {
-                    queue_cancel(&mut self.backlog, &mut self.queued_cancels, *id);
-                }
+                queue_all_cancels(&mut self.pending, &mut self.backlog);
             },
         )
     }
@@ -107,7 +104,7 @@ fn persistent_failures_shutdown_once_and_keep_every_pending_resource() {
     harness.pending.insert(2, pending_read(Arc::clone(&file), &count, &bytes));
     let ptrs: Vec<_> = (1..=2).map(|id| harness.pending[&id].buf.as_ptr()).collect();
     // Model an already queued drop-cancel; shutdown must not duplicate it.
-    queue_cancel(&mut harness.backlog, &mut harness.queued_cancels, 1);
+    harness.pending.get_mut(&1).unwrap().queue_cancel(&mut harness.backlog, 1);
 
     for attempt in 1..=MAX_CONSECUTIVE_SUBMIT_ERRORS + 2 {
         assert_eq!(harness.fail(libc::EPERM), 0);
@@ -125,7 +122,15 @@ fn persistent_failures_shutdown_once_and_keep_every_pending_resource() {
     }
     assert!(harness.logged);
     assert_eq!(harness.backlog.len(), 2);
-    assert_eq!(harness.queued_cancels, HashSet::from([1, 2]));
+    // A late drop after shutdown must not duplicate either cancellation,
+    // even if its first SQE has already left the backlog.
+    assert_eq!(harness.backlog.pop_front().unwrap().get_user_data(), CANCEL_BIT | 1);
+    assert_eq!(harness.backlog.pop_front().unwrap().get_user_data(), CANCEL_BIT | 2);
+    for (&id, read) in &mut harness.pending {
+        assert!(read.cancel_requested);
+        read.queue_cancel(&mut harness.backlog, id);
+    }
+    assert!(harness.backlog.is_empty());
     assert_eq!(
         harness.stats.submit_errors.load(Ordering::SeqCst),
         u64::from(MAX_CONSECUTIVE_SUBMIT_ERRORS + 2)

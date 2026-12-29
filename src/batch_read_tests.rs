@@ -153,6 +153,29 @@ fn deferred_batch_member_notifies_when_polled_after_byte_permit_returns() {
 }
 
 #[test]
+fn dropping_completed_batch_does_not_queue_stale_cancels_or_wake_the_driver() {
+    let (driver, receivers) = driver(1, MAX_BATCH_READS, None);
+    let handles = driver.read_at_batch(requests(MAX_BATCH_READS)).unwrap();
+    let wake = &driver.shards[0].wake_efd;
+    assert_eq!(notifications(wake), 1);
+    // Model terminal delivery before the handles are polled, including errors.
+    for i in 0..MAX_BATCH_READS {
+        let Msg::Read { done, .. } = receivers[0].try_recv().unwrap() else {
+            panic!("expected read");
+        };
+        let outcome = if i % 2 == 0 {
+            Ok(vec![0; 8])
+        } else {
+            Err(io::Error::other("read failed"))
+        };
+        done.send(outcome).unwrap();
+    }
+    drop(handles);
+    let messages = receivers[0].try_iter().count();
+    assert_eq!((messages, notifications(wake)), (0, 0));
+}
+
+#[test]
 fn dropping_batch_routes_cancels_and_keeps_accepted_permits_owned() {
     let (driver, receivers) = driver(1, 2, Some(16));
     let handles = driver.read_at_batch(requests(2)).unwrap();
