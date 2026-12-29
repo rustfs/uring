@@ -19,6 +19,12 @@ Tracking: [rustfs/backlog#2647](https://github.com/rustfs/backlog/issues/2647), 
   skips result memmove/truncation/materialization, including direct-I/O padding.
 - [x] Keep fd, buffer, and permit ownership until read completion and pending
   removal. AsyncCancel CQEs still only update cancel statistics.
+- [x] On drop, close the result receiver first. A queued success or error means
+  delivery already won, so skip the cancel message and eventfd write. When
+  close wins, keep the best-effort cancel and wake the accepting shard.
+- [x] Track the queued cancel on the pending read itself. Drop and shutdown
+  share one cancellation per read, even after the cancel SQE leaves the backlog.
+  Repeated shutdown messages do not rescan the pending table.
 - [x] Bounded intake/reap and explicit finite-batch notifications (see
   [driver fairness](driver-fairness.md) and [batch reads](batch-reads.md)).
   No state-handshake/global wake coalescing is introduced.
@@ -26,6 +32,13 @@ Tracking: [rustfs/backlog#2647](https://github.com/rustfs/backlog/issues/2647), 
 - [ ] Isolated before/after benchmark evidence; no measured speedup is claimed.
 
 ## Review and validation
+
+`dropping_completed_batch_does_not_queue_stale_cancels_or_wake_the_driver`
+models 64 completed, unpolled reads with a mix of successes and errors. On
+Linux the old drop path queued 64 redundant messages and signaled the eventfd
+64 times. The same test now observes zero of each. The initial batch wake is
+counted separately. This threadless test measures queue traffic and eventfd
+increments only. It does not measure scheduler wakeups or I/O latency.
 
 The completion decision now lives in `reap_read` so deterministic tests can
 provide short reads and transient errnos without regular-file timing races.
